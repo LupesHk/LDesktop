@@ -15,7 +15,7 @@ from winotify import Notification
 
 from modules.device import get_device_token
 from core.service_config import API_BASE_URL
-from core.paths import DATA_DIR, FFMPEG
+from core.paths import DATA_DIR, FFMPEG, FFPROBE
 
 
 CAPTURE_DIR = DATA_DIR / "captures"
@@ -36,6 +36,39 @@ REPLAY_PATTERN = re.compile(
     r"^replay_([a-f0-9]{32})$",
     re.IGNORECASE
 )
+
+class PermanentReplayError(RuntimeError):
+    pass
+
+
+def get_replay_duration(filepath):
+    result = subprocess.run(
+        [
+            str(FFPROBE),
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(filepath),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+    if result.returncode != 0:
+        raise PermanentReplayError("Invalid replay duration.")
+
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        raise PermanentReplayError("Invalid replay duration.")
+
+    if not 0 < duration < float("inf"):
+        raise PermanentReplayError("Invalid replay duration.")
+
+    return duration
+
 
 def ensure_queue_dirs():
     CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
@@ -80,6 +113,10 @@ def prepare_capture_queue():
 
     # Recupera replays antigos sem identificador padronizado.
     for filepath in REPLAY_QUEUE_DIR.glob("*.mp4"):
+        if filepath.name.startswith("prepared_"):
+            filepath.unlink(missing_ok=True)
+            continue
+
         if not REPLAY_PATTERN.fullmatch(filepath.stem):
             new_path = REPLAY_QUEUE_DIR / f"replay_{uuid4().hex}.mp4"
 
@@ -168,6 +205,12 @@ def queue_replay(source, game_name=None):
                 "Dispositivo não vinculado",
                 "O replay foi salvo no computador, mas não entrou na fila."
             )
+            return False
+
+        duration = get_replay_duration(source)
+
+        if duration > 65:
+            print("[REPLAY QUEUE] Replay longo mantido na biblioteca.")
             return False
 
         size = source.stat().st_size
@@ -265,6 +308,11 @@ class CaptureQueueWorker(QThread):
 
     def prepare_replay_upload(self, filepath, replay_id):
         """Retorna o original ou uma cópia comprimida para o Discord."""
+        duration = get_replay_duration(filepath)
+
+        if duration > 65:
+            raise PermanentReplayError("Replay too long for automatic upload.")
+
         original_size = filepath.stat().st_size
 
         if original_size <= MAX_UPLOAD_BYTES:
@@ -280,10 +328,23 @@ class CaptureQueueWorker(QThread):
         )
 
         # Reduz gradualmente a taxa de bits até caber no limite.
-        encoding_profiles = (
-            ("3500k", "4000k", "8000k"),
-            ("2800k", "3200k", "6400k"),
-            ("2200k", "2600k", "5200k")
+        target_bytes = MAX_UPLOAD_BYTES * 0.92
+        audio_kbps = 128
+
+        video_kbps = int(
+            target_bytes * 8 / duration / 1000
+        ) - audio_kbps
+
+        encoding_profiles = tuple(
+            (
+                f"{rate}k",
+                f"{int(rate * 1.10)}k",
+                f"{rate * 2}k",
+            )
+            for rate in (
+                max(100, int(video_kbps * factor))
+                for factor in (1.0, 0.85, 0.70)
+            )
         )
 
         for bitrate, maxrate, bufsize in encoding_profiles:
@@ -352,7 +413,7 @@ class CaptureQueueWorker(QThread):
 
         prepared.unlink(missing_ok=True)
 
-        raise RuntimeError(
+        raise PermanentReplayError(
             "Não foi possível reduzir o replay para menos de 18 MiB."
         )
 
@@ -513,6 +574,29 @@ class CaptureQueueWorker(QThread):
                 failures = 0
                 retry_at = 0
                 failure_notified = False
+
+            except PermanentReplayError as error:
+                rejected = DATA_DIR / "replay_not_uploaded"
+                rejected.mkdir(parents=True, exist_ok=True)
+
+                try:
+                    filepath.replace(rejected / filepath.name)
+
+                    metadata = filepath.with_suffix(".json")
+                    if metadata.exists():
+                        metadata.replace(rejected / metadata.name)
+
+                    self.status.emit(
+                        f"[QUEUE] Replay retirado da fila: {error}"
+                    )
+
+                    failures = 0
+                    retry_at = 0
+                    failure_notified = False
+
+                except OSError as move_error:
+                    print(f"[QUEUE] Cleanup error: {move_error}")
+                    self._stop_event.wait(30)
 
             except Exception as error:
                 delay = RETRY_INTERVALS[

@@ -23,7 +23,7 @@ from core.paths import (
 
 FPS = 30
 SEGMENT_DURATION = 1
-BUFFER_SECONDS = 30
+BUFFER_SECONDS = 300
 BITRATE = "6M"
 
 class ReplayRecorder:
@@ -218,7 +218,7 @@ class ReplayRecorder:
             "-f", "segment",
             "-segment_time", str(SEGMENT_DURATION),
             "-segment_time_delta", "0.05",
-            "-segment_wrap", str(BUFFER_SECONDS + 1),
+            "-segment_wrap", str(BUFFER_SECONDS + 16),
             "-segment_start_number", "0",
             "-reset_timestamps", "1",
             "-segment_format", "mp4",
@@ -317,7 +317,9 @@ class ReplayRecorder:
             and self.process.poll() is None
         )
 
-    def save_replay(self):
+    def save_replay(self, duration=30, detection=None):
+        if duration not in (30, 60, 300):
+            raise ValueError("Invalid replay duration.")
 
         if not self.is_running():
             raise RuntimeError(
@@ -328,7 +330,8 @@ class ReplayRecorder:
         detected_game = UNKNOWN_GAME
 
         try:
-            detection = self.game_detector.detect_active_game()
+            if detection is None:
+                detection = self.game_detector.detect_active_game()
             detected_game = detection.get("game_name") or UNKNOWN_GAME
 
             window_info = detection.get("window_info") or {}
@@ -367,35 +370,76 @@ class ReplayRecorder:
 
         SAVED_DIR.mkdir(parents=True, exist_ok=True)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
         snapshot_dir = SAVED_DIR / f"snapshot_{timestamp}"
         snapshot_dir.mkdir(parents=True, exist_ok=True)
 
         segments = []
+        snapshots = []
+        cutoff = time.time() - 1.5
+        audio_snapshot = self.audio_capture.snapshot_chunks()
+        candidates = []
 
-        for source in sorted(BUFFER_DIR.glob("segment_*.mp4")):
+        for source in BUFFER_DIR.glob("segment_*.mp4"):
+            try:
+                info = source.stat()
+                if info.st_mtime <= cutoff:
+                    candidates.append((info.st_mtime_ns, source, info))
+            except OSError:
+                continue
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        selected = []
+
+        for item in candidates[:duration]:
+            if selected:
+                previous = selected[-1]
+                gap = (previous[0] - item[0]) / 1_000_000_000
+
+                if gap > 2.5:
+                    print(f"[REPLAY] Segment gap: {gap:.2f}s")
+                    break
+
+            selected.append(item)
+
+        for _, source, before in reversed(selected):
             snapshot = snapshot_dir / source.name
 
             try:
-                before = source.stat()
+                current = source.stat()
 
-                # Ignora segmentos muito recentes, possivelmente em gravação.
-                if time.time() - before.st_mtime < 1.5:
+                if (
+                    current.st_size != before.st_size
+                    or current.st_mtime_ns != before.st_mtime_ns
+                ):
+                    snapshots.clear()
                     continue
 
                 shutil.copy2(source, snapshot)
-
                 after = source.stat()
 
-                # Descarta cópias feitas enquanto o FFmpeg alterava o arquivo.
                 if (
                     before.st_size != after.st_size
                     or before.st_mtime_ns != after.st_mtime_ns
                 ):
                     snapshot.unlink(missing_ok=True)
+                    snapshots.clear()
                     continue
 
+                snapshots.append(snapshot)
+
+            except OSError:
+                snapshot.unlink(missing_ok=True)
+                snapshots.clear()
+
+        snapshots.reverse()
+
+        print(f"[REPLAY] Segments preserved: {len(snapshots)}/{duration}")
+
+        for snapshot in snapshots:
+            try:
                 result = subprocess.run(
                     [
                         str(FFPROBE),
@@ -412,29 +456,23 @@ class ReplayRecorder:
                 )
 
                 if result.returncode != 0:
-                    snapshot.unlink(missing_ok=True)
-                    continue
+                    break
 
-                duration = float(result.stdout.strip())
+                segment_duration = float(result.stdout.strip())
 
-                if 0.90 <= duration <= 1.10:
-                    segments.append(snapshot)
-                else:
-                    snapshot.unlink(missing_ok=True)
+                if not 0.90 <= segment_duration <= 1.10:
+                    break
 
-            except (
-                ValueError,
-                subprocess.TimeoutExpired,
-                OSError
-            ):
-                snapshot.unlink(missing_ok=True)
-                continue
+                segments.append(snapshot)
+
+            except (ValueError, subprocess.TimeoutExpired, OSError):
+                break
 
         segments.sort(
             key=lambda file: file.stat().st_mtime
         )
 
-        segments = segments[-30:]
+        segments = segments[-duration:]
 
         if not segments:
             shutil.rmtree(snapshot_dir, ignore_errors=True)
@@ -444,7 +482,7 @@ class ReplayRecorder:
             )
 
         timestamp = datetime.now().strftime(
-            "%Y%m%d_%H%M%S"
+            "%Y%m%d_%H%M%S_%f"
         )
 
         output = SAVED_DIR / f"replay_{timestamp}.mp4"
@@ -463,6 +501,13 @@ class ReplayRecorder:
         replay_saved = False
 
         try:
+
+            self.audio_capture.save_wav(
+                audio_file,
+                duration=len(segments),
+                end_time=replay_end_time,
+                chunks=audio_snapshot
+            )
 
             # Prepara a lista de vídeos
             with open(
@@ -497,7 +542,7 @@ class ReplayRecorder:
                 concat_command,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=max(30, duration),
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
 
@@ -506,12 +551,6 @@ class ReplayRecorder:
                     f"Erro ao montar vídeo: {result.stderr}"
                 )
 
-            # Extrai os últimos 30 segundos de áudio
-            self.audio_capture.save_wav(
-                audio_file,
-                duration=30,
-                end_time=replay_end_time
-            )
 
             # Junta vídeo e áudio no MP4 final
             mux_command = [
@@ -540,7 +579,7 @@ class ReplayRecorder:
                 mux_command,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=max(60, duration * 2),
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
 

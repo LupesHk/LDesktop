@@ -8,6 +8,7 @@ SHORTCUT_SETTINGS_FILE = DATA_DIR / "shortcut_settings.json"
 DEFAULT_SHORTCUTS = {
     "capture": "f8",
     "replay": "f9",
+    "overlay": "alt+l",
 }
 
 
@@ -23,26 +24,31 @@ def load_shortcuts():
         print(f"[SHORTCUTS] Erro ao ler configurações: {error}")
         data = {}
 
-    capture = str(data.get("capture") or DEFAULT_SHORTCUTS["capture"]).strip().lower()
-    replay = str(data.get("replay") or DEFAULT_SHORTCUTS["replay"]).strip().lower()
+    settings = {
+        key: str(data.get(key) or default).strip().lower()
+        for key, default in DEFAULT_SHORTCUTS.items()
+    }
 
-    if not capture or not replay or capture == replay:
-        print("[SHORTCUTS] Configuração inválida; usando atalhos padrão.")
+    if not all(settings.values()) or len(set(settings.values())) != 3:
+        print("[SHORTCUTS] Invalid settings; using defaults.")
         return DEFAULT_SHORTCUTS.copy()
 
-    return {"capture": capture, "replay": replay}
+    return settings
 
 
-def save_shortcuts(capture, replay):
-    capture = str(capture).strip().lower()
-    replay = str(replay).strip().lower()
+def save_shortcuts(capture, replay, overlay="alt+l"):
+    settings = {
+        "capture": str(capture).strip().lower(),
+        "replay": str(replay).strip().lower(),
+        "overlay": str(overlay).strip().lower(),
+    }
 
-    if not capture or not replay:
-        raise ValueError("Os dois atalhos precisam estar definidos.")
-    if capture == replay:
-        raise ValueError("Os atalhos de captura e replay não podem ser iguais.")
+    if not all(settings.values()):
+        raise ValueError("Defina todos os atalhos.")
 
-    settings = {"capture": capture, "replay": replay}
+    if len(set(settings.values())) != 3:
+        raise ValueError("Os atalhos precisam ser diferentes.")
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     temporary = SHORTCUT_SETTINGS_FILE.with_suffix(".json.tmp")

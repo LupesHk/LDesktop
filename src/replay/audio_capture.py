@@ -19,7 +19,7 @@ class AudioCapture:
     SAMPLE_RATE = 48000
     CHUNK_SECONDS = 0.05
     BLOCKSIZE_SECONDS = 0.20
-    BUFFER_SECONDS = 32
+    BUFFER_SECONDS = 330
 
     SYSTEM_VOLUME = 0.60
     MICROPHONE_VOLUME = 0.85
@@ -209,10 +209,18 @@ class AudioCapture:
             self.errors.append(f"Microfone: {error}")
             print(f"[AUDIO] Erro no microfone: {error}")
 
-    def get_mixed_audio(self, duration=30, end_time=None):
+    def snapshot_chunks(self):
         with self.lock:
-            system_chunks = list(self.system_chunks)
-            microphone_chunks = list(self.microphone_chunks)
+            return (
+                list(self.system_chunks),
+                list(self.microphone_chunks),
+            )
+
+    def get_mixed_audio(self, duration=30, end_time=None, chunks=None):
+        if chunks is None:
+            chunks = self.snapshot_chunks()
+
+        system_chunks, microphone_chunks = chunks
 
         if not system_chunks:
             raise RuntimeError("Nenhum áudio do sistema foi capturado.")
@@ -289,10 +297,11 @@ class AudioCapture:
 
         return mixed
 
-    def save_wav(self, filepath, duration=30, end_time=None):
+    def save_wav(self, filepath, duration=30, end_time=None, chunks=None):
         audio = self.get_mixed_audio(
             duration=duration,
             end_time=end_time,
+            chunks=chunks,
         )
 
         filepath = Path(filepath)

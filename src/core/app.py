@@ -1,3 +1,4 @@
+import time
 import sys
 import signal
 import os
@@ -12,6 +13,7 @@ from modules.live_viewer import LiveViewerDialog
 from modules.replay_player import ReplayPlayerWidget
 
 import keyboard
+from modules.replay_overlay import ReplayOverlay
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QTabWidget, QKeySequenceEdit
 
@@ -143,6 +145,22 @@ class CaptureWorker(QThread):
     def run(self):
         try:
             result = capture_screen()
+            self.completed.emit(result)
+        except Exception as error:
+            self.completed.emit(error)
+
+class ReplayWorker(QThread):
+    completed = Signal(object)
+
+    def __init__(self, recorder, duration=30, parent=None, detection=None):
+        super().__init__(parent)
+        self.recorder = recorder
+        self.duration = duration
+        self.detection = detection
+
+    def run(self):
+        try:
+            result = self.recorder.save_replay(self.duration, detection=self.detection)
             self.completed.emit(result)
         except Exception as error:
             self.completed.emit(error)
@@ -306,6 +324,7 @@ class LiveToast(QFrame):
 class LDesktop(QMainWindow):
     capture_requested = Signal()
     replay_requested = Signal()
+    overlay_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -318,6 +337,14 @@ class LDesktop(QMainWindow):
         self.replay_player_page = None
 
         self.recorder = ReplayRecorder()
+        self.replay_overlay = None
+        self.overlay_game_detection = None
+        self.overlay_last_toggle = 0.0
+        self.replay_worker = None
+        self.replay_buffer_enabled = True
+        self.replay_last_restart = 0
+        self.replay_last_progress = time.monotonic()
+        self.replay_segment_marker = None
 
         self.capture_worker = None
         self.capture_queue_worker = None
@@ -327,6 +354,7 @@ class LDesktop(QMainWindow):
 
         self.hotkey_id = None
         self.replay_hotkey_id = None
+        self.overlay_hotkey_id = None
         self.shortcuts = load_shortcuts()
 
         self.pending_count = 0
@@ -339,6 +367,7 @@ class LDesktop(QMainWindow):
 
         self.capture_requested.connect(self.start_capture)
         self.replay_requested.connect(self.save_replay)
+        self.overlay_requested.connect(self.toggle_replay_overlay)
         self.audio_test_worker = None
 
         try:
@@ -376,6 +405,10 @@ class LDesktop(QMainWindow):
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self.refresh_runtime_status)
         self.status_timer.start(1500)
+
+        self.replay_watchdog = QTimer(self)
+        self.replay_watchdog.timeout.connect(self.check_replay_buffer)
+        self.replay_watchdog.start(5000)
 
         self.refresh_runtime_status()
         self.refresh_replay_history()
@@ -1183,6 +1216,21 @@ class LDesktop(QMainWindow):
         replay_row.addWidget(self.replay_shortcut_edit)
         shortcuts_box.addLayout(replay_row)
 
+        overlay_row = QHBoxLayout()
+        overlay_label = QLabel("Abrir menu de replays")
+        overlay_label.setObjectName("muted")
+
+        self.overlay_shortcut_edit = QKeySequenceEdit()
+        self.overlay_shortcut_edit.setMaximumSequenceLength(1)
+        self.overlay_shortcut_edit.setMinimumWidth(190)
+        self.overlay_shortcut_edit.setKeySequence(
+            QKeySequence(self.shortcuts["overlay"])
+        )
+
+        overlay_row.addWidget(overlay_label, 1)
+        overlay_row.addWidget(self.overlay_shortcut_edit)
+        shortcuts_box.addLayout(overlay_row)
+
         shortcut_buttons = QHBoxLayout()
         save_shortcuts_button = QPushButton("Salvar atalhos")
         save_shortcuts_button.setObjectName("primaryButton")
@@ -1649,6 +1697,7 @@ class LDesktop(QMainWindow):
                         f"{imported} replay(s) antigo(s) catalogado(s)."
                     )
 
+            library.reconcile_missing_replays()
             all_records = library.list_replays(limit=10000)
             games = library.list_games()
             summary = library.get_summary()
@@ -2211,25 +2260,31 @@ class LDesktop(QMainWindow):
         self.capture_queue_worker.start()
 
     def _register_hotkey_pair(self, shortcuts):
-        capture_id = keyboard.add_hotkey(
-            shortcuts["capture"],
-            self.capture_requested.emit,
-        )
+        registered = []
 
         try:
-            replay_id = keyboard.add_hotkey(
-                shortcuts["replay"],
-                self.replay_requested.emit,
-            )
+            for key, callback in (
+                ("capture", self.capture_requested.emit),
+                ("replay", self.replay_requested.emit),
+                ("overlay", self.overlay_requested.emit),
+            ):
+                registered.append(
+                    keyboard.add_hotkey(
+                        shortcuts[key],
+                        callback,
+                        trigger_on_release=False,
+                    )
+                )
         except Exception:
-            keyboard.remove_hotkey(capture_id)
+            for hotkey_id in registered:
+                keyboard.remove_hotkey(hotkey_id)
             raise
 
-        return capture_id, replay_id
+        return tuple(registered)
 
     def register_hotkeys(self):
         try:
-            self.hotkey_id, self.replay_hotkey_id = (
+            self.hotkey_id, self.replay_hotkey_id, self.overlay_hotkey_id = (
                 self._register_hotkey_pair(self.shortcuts)
             )
         except Exception as error:
@@ -2245,38 +2300,29 @@ class LDesktop(QMainWindow):
             f"{self.shortcuts['replay']}"
         )
 
-    def save_shortcut_settings(self):
-        capture = (
-            self.capture_shortcut_edit.keySequence()
-            .toString()
-            .strip()
-            .lower()
-        )
-        replay = (
-            self.replay_shortcut_edit.keySequence()
-            .toString()
-            .strip()
-            .lower()
-        )
+        print(f"[L DESKTOP] Atalho do overlay registrado: {self.shortcuts['overlay']}")
 
-        if not capture or not replay:
+    def save_shortcut_settings(self):
+        capture = self.capture_shortcut_edit.keySequence().toString().strip().lower()
+        replay = self.replay_shortcut_edit.keySequence().toString().strip().lower()
+        overlay = self.overlay_shortcut_edit.keySequence().toString().strip().lower()
+
+        if not all((capture, replay, overlay)):
             QMessageBox.warning(
-                self,
-                "Atalhos incompletos",
-                "Defina um atalho para captura e outro para replay.",
+                self, "Atalhos incompletos",
+                "Defina todos os atalhos."
             )
             return
 
-        if capture == replay:
+        if len({capture, replay, overlay}) != 3:
             QMessageBox.warning(
-                self,
-                "Conflito de atalhos",
-                "A captura e o replay precisam utilizar atalhos diferentes.",
+                self, "Conflito de atalhos",
+                "Todos os atalhos precisam ser diferentes."
             )
             return
 
         previous = self.shortcuts.copy()
-        old_ids = (self.hotkey_id, self.replay_hotkey_id)
+        old_ids = (self.hotkey_id, self.replay_hotkey_id, self.overlay_hotkey_id)
 
         for hotkey_id in old_ids:
             if hotkey_id is not None:
@@ -2287,12 +2333,13 @@ class LDesktop(QMainWindow):
 
         self.hotkey_id = None
         self.replay_hotkey_id = None
+        self.overlay_hotkey_id = None
         new_ids = None
-        updated = {"capture": capture, "replay": replay}
+        updated = {"capture": capture, "replay": replay, "overlay": overlay}
 
         try:
             new_ids = self._register_hotkey_pair(updated)
-            save_shortcuts(capture, replay)
+            save_shortcuts(capture, replay, overlay)
         except Exception as error:
             if new_ids:
                 for hotkey_id in new_ids:
@@ -2302,7 +2349,7 @@ class LDesktop(QMainWindow):
                         pass
 
             try:
-                self.hotkey_id, self.replay_hotkey_id = (
+                self.hotkey_id, self.replay_hotkey_id, self.overlay_hotkey_id = (
                     self._register_hotkey_pair(previous)
                 )
             except Exception as restore_error:
@@ -2312,6 +2359,7 @@ class LDesktop(QMainWindow):
                 )
 
             self.shortcuts = previous
+            self.overlay_shortcut_edit.setKeySequence(QKeySequence(previous['overlay']))
             self.capture_shortcut_edit.setKeySequence(
                 QKeySequence(previous["capture"])
             )
@@ -2326,7 +2374,7 @@ class LDesktop(QMainWindow):
             )
             return
 
-        self.hotkey_id, self.replay_hotkey_id = new_ids
+        self.hotkey_id, self.replay_hotkey_id, self.overlay_hotkey_id = new_ids
         self.shortcuts = updated
 
         if hasattr(self, "tray_capture_action"):
@@ -2347,7 +2395,110 @@ class LDesktop(QMainWindow):
     def restore_default_shortcuts(self):
         self.capture_shortcut_edit.setKeySequence(QKeySequence("F8"))
         self.replay_shortcut_edit.setKeySequence(QKeySequence("F9"))
+        self.overlay_shortcut_edit.setKeySequence(QKeySequence('Alt+L'))
         self.save_shortcut_settings()
+
+    def toggle_replay_overlay(self):
+        now = time.monotonic()
+
+        if now - self.overlay_last_toggle < 0.5:
+            return
+
+        self.overlay_last_toggle = now
+
+        if self.replay_overlay is None:
+            self.replay_overlay = ReplayOverlay()
+            self.replay_overlay.selected.connect(
+                self.save_overlay_replay
+            )
+
+        if self.replay_overlay.isVisible():
+            self.replay_overlay.hide()
+            return
+
+        from core.paths import BUFFER_DIR
+
+        running = self.recorder.is_running()
+        available = 0
+
+        if running:
+            available = min(
+                300,
+                max(0, len(list(
+                    BUFFER_DIR.glob("segment_*.mp4")
+                )) - 2)
+            )
+
+        self.overlay_game_detection = {}
+
+        try:
+            self.overlay_game_detection = (
+                self.recorder.game_detector.detect_active_game() or {}
+            )
+
+            print(
+                "[OVERLAY] Jogo identificado: "
+                + str(self.overlay_game_detection.get("game_name"))
+            )
+        except Exception as error:
+            print(f"[OVERLAY] Falha na identificacao: {error}")
+
+        self.replay_overlay.open_overlay(
+            running and not self.replay_is_saving(),
+            available,
+            self.shortcuts["overlay"]
+        )
+
+        print(f"[OVERLAY] Aberto. Buffer: {available}s")
+
+    def check_replay_buffer(self):
+        if self.replay_is_saving():
+            return
+
+        if not self.replay_buffer_enabled:
+            return
+
+        from core.paths import BUFFER_DIR
+        now = time.monotonic()
+
+        running = self.recorder.is_running()
+
+        if running:
+            try:
+                latest = max(
+                    (f.stat().st_mtime_ns for f in BUFFER_DIR.glob("segment_*.mp4")),
+                    default=None,
+                )
+            except OSError:
+                return
+
+            if latest != self.replay_segment_marker:
+                self.replay_segment_marker = latest
+                self.replay_last_progress = now
+                return
+
+            if now - self.replay_last_progress < 20:
+                return
+
+        if now - self.replay_last_restart < 30:
+            return
+
+        self.replay_last_restart = now
+        process = self.recorder.process
+        code = process.poll() if process else None
+
+        print(f"[WATCHDOG] Buffer interrompido ou travado. Exit code: {code}")
+
+        try:
+            self.recorder.stop()
+            self.recorder.start()
+            self.replay_last_progress = time.monotonic()
+            self.replay_segment_marker = None
+            print("[WATCHDOG] Replay Buffer recuperado.")
+        except Exception as error:
+            print(f"[WATCHDOG] Falha na recuperacao: {error}")
+
+        self.refresh_runtime_status()
 
     def start_replay_buffer(self):
         try:
@@ -2441,53 +2592,86 @@ class LDesktop(QMainWindow):
             print("[L DESKTOP] Não foi possível salvar a captura.")
 
     def toggle_replay(self):
-        try:
-            if self.recorder.is_running():
-                self.recorder.stop()
-                print("[L DESKTOP] Replay Buffer encerrado.")
-            else:
-                self.recorder.start()
-                print("[L DESKTOP] Replay Buffer iniciado.")
+        if self.replay_is_saving():
+            print('[REPLAY] Aguarde o salvamento terminar.')
+            return
 
+        self.replay_buffer_enabled = not self.replay_buffer_enabled
+
+        try:
+            if not self.replay_buffer_enabled:
+                self.recorder.stop()
+                print("[L DESKTOP] Buffer desativado manualmente.")
+            else:
+                self.recorder.stop()
+                self.recorder.start()
+                self.replay_last_progress = time.monotonic()
+                self.replay_segment_marker = None
+                print("[L DESKTOP] Buffer ativado manualmente.")
         except Exception as error:
             print(f"[L DESKTOP] Erro no Replay Buffer: {error}")
 
         self.refresh_runtime_status()
 
-    def save_replay(self):
-        try:
-            print("[L DESKTOP] Preparando replay...")
+    def replay_is_saving(self):
+        return self.replay_worker is not None
 
-            filepath = self.recorder.save_replay()
+    def save_overlay_replay(self, duration):
+        detection = self.overlay_game_detection
+        self.overlay_game_detection = None
+        self.save_replay(duration, detection=detection)
 
-            print(f"[L DESKTOP] Replay salvo: {filepath}")
-            self.last_replay_label.setText(filepath.name)
-            self.show_success_toast(
-                "REPLAY SALVO",
-                "Os últimos 30 segundos foram salvos."
-            )
+    def save_replay(self, duration=30, detection=None):
+        if isinstance(duration, bool):
+            duration = 30
 
-            if queue_replay(
-                filepath,
-                game_name=getattr(
-                    self.recorder,
-                    "last_saved_game",
-                    "Sem jogo identificado",
-                ),
-            ):
-                print("[L DESKTOP] Replay adicionado à fila de envio.")
+        if self.replay_is_saving():
+            print("[REPLAY] Ja existe um salvamento em andamento.")
+            return
 
-            self.refresh_replay_history()
-            self.refresh_runtime_status()
+        if not self.recorder.is_running():
+            QMessageBox.warning(self, "Replay", "Replay Buffer inativo.")
+            return
 
-        except Exception as error:
-            print(f"[L DESKTOP] Erro ao salvar replay: {error}")
+        print(f"[REPLAY] Preparando replay de {duration}s...")
 
-            QMessageBox.warning(
-                self,
-                "Erro ao salvar replay",
-                str(error),
-            )
+        self.replay_worker = ReplayWorker(
+            self.recorder, duration, self, detection=detection
+        )
+        self.replay_worker.completed.connect(self.on_replay_saved)
+        self.replay_worker.finished.connect(self.on_replay_worker_finished)
+        self.replay_worker.start()
+
+    def on_replay_saved(self, result):
+        if isinstance(result, Exception):
+            print(f"[REPLAY] Erro: {result}")
+            QMessageBox.warning(self, "Erro ao salvar replay", str(result))
+            return
+
+        filepath = result
+        print(f"[REPLAY] Salvo: {filepath}")
+        self.last_replay_label.setText(filepath.name)
+
+        self.show_success_toast(
+            "REPLAY SALVO",
+            "Replay salvo com sucesso."
+        )
+
+        if queue_replay(
+            filepath,
+            game_name=self.recorder.last_saved_game
+        ):
+            print("[REPLAY] Adicionado a fila de envio.")
+
+        self.refresh_replay_history()
+        self.refresh_runtime_status()
+
+    def on_replay_worker_finished(self):
+        worker = self.replay_worker
+        self.replay_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
 
     # ---------------------------------------------------------
     # PASTAS E CONEXÃO
@@ -2880,6 +3064,8 @@ class LDesktop(QMainWindow):
         try:
             if self.replay_hotkey_id is not None:
                 keyboard.remove_hotkey(self.replay_hotkey_id)
+            if self.overlay_hotkey_id is not None:
+                keyboard.remove_hotkey(self.overlay_hotkey_id)
         except Exception as error:
             print(f"[L DESKTOP] Erro ao remover F9: {error}")
 
@@ -2920,6 +3106,16 @@ class LDesktop(QMainWindow):
                 self.audio_test_worker.wait()
         except Exception as error:
             print(f"[L DESKTOP] Erro ao encerrar teste de áudio: {error}")
+
+        if self.replay_overlay is not None:
+            self.replay_overlay.close()
+
+        self.replay_buffer_enabled = False
+        if hasattr(self, "replay_watchdog"):
+            self.replay_watchdog.stop()
+
+        if self.replay_worker is not None:
+            self.replay_worker.wait()
 
         try:
             self.recorder.stop()
@@ -3096,6 +3292,10 @@ class LDesktop(QMainWindow):
             )
             return
 
+        if self.replay_is_saving():
+            print('[REPLAY] Aguarde o salvamento terminar.')
+            return
+
         if not self.save_microphone_selection():
             return
 
@@ -3109,7 +3309,8 @@ class LDesktop(QMainWindow):
                 )
                 self.recorder.stop()
 
-            self.recorder.start()
+            if self.replay_buffer_enabled:
+                self.recorder.start()
 
             self.audio_test_status.setText(
                 "Microfone aplicado."

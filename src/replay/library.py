@@ -545,6 +545,37 @@ class ReplayLibrary:
             )
             return None
 
+    def reconcile_missing_replays(self):
+        """Remove registros de replays que nao existem mais."""
+        if not self.saved_dir.is_dir():
+            return 0
+
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT file_path FROM replays"
+            ).fetchall()
+
+        removed = 0
+
+        for row in rows:
+            filepath = Path(row["file_path"])
+
+            try:
+                filepath.stat()
+            except FileNotFoundError:
+                try:
+                    self.delete_replay(filepath)
+                    removed += 1
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    print(f"[REPLAY LIBRARY] Cleanup error: {error}")
+            except OSError:
+                continue
+
+        if removed:
+            print(f"[REPLAY LIBRARY] {removed} orphan record(s) removed.")
+
+        return removed
+
     def list_replays(self, game_name=None, limit=100):
         """Retorna os replays mais recentes registrados no catálogo."""
         limit = max(1, min(int(limit), 10000))
